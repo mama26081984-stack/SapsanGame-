@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Сапсан: Железнодорожный Симулятор</title>
+  <link rel="manifest" href="manifest.json" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+    body { background: #090d16; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    #viewport { position: relative; flex: 1; overflow: hidden; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+    canvas { width: 100%; height: 100%; display: block; }
+    .hud-top { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; justify-content: space-between; pointer-events: none; gap: 10px; flex-wrap: wrap; }
+    .panel { pointer-events: auto; background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.16); border-radius: 10px; padding: 8px 12px; display: flex; align-items: center; gap: 10px; font-size: 13px; }
+    select, button, input[type="range"] { background: #1e293b; color: #fff; border: 1px solid rgba(255,255,255,0.22); border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+    button:hover { background: #334155; }
+    .controls-bottom { background: #0f172a; border-top: 1px solid rgba(255,255,255,0.15); padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; font-size: 12px; }
+    .group { display: flex; align-items: center; gap: 8px; }
+    .badge { background: #16a34a; padding: 3px 8px; border-radius: 5px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <canvas id="simCanvas"></canvas>
+    <div class="hud-top">
+      <div class="panel">
+        <span class="badge" id="klubBadge">КЛУБ-У: ЗЕЛЁНЫЙ</span>
+        <span id="radioText">Диспетчер: Путь свободен, следование по графику.</span>
+      </div>
+      <div class="panel">
+        <button id="hornBtn">📯 Гудок</button>
+        <button id="brakeBtn">🛑 Тормоз</button>
+        <button id="pauseBtn">⏸ Пауза</button>
+        <button id="resetZoomBtn">🔍 Сброс зума</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls-bottom">
+    <div class="group">
+      <label>Поезд:</label>
+      <select id="trainSelect">
+        <option value="250" data-color="#e2e8f0" data-stripe="#dc2626">Сапсан (250 км/ч)</option>
+        <option value="160" data-color="#f8fafc" data-stripe="#ef4444">Ласточка (160 км/ч)</option>
+        <option value="220" data-color="#f1f5f9" data-stripe="#2563eb">Аллегро (220 км/ч)</option>
+        <option value="320" data-color="#ffffff" data-stripe="#0284c7">Шинкансэн (320 км/ч)</option>
+        <option value="330" data-color="#f8fafc" data-stripe="#dc2626">ICE 3 (330 км/ч)</option>
+      </select>
+    </div>
+    <div class="group">
+      <label>Тяга / Скорость:</label>
+      <input id="throttle" type="range" min="0" max="250" value="140" />
+      <strong id="speedDisplay">0 км/ч</strong>
+    </div>
+    <div class="group">
+      <label>Время / Сезон:</label>
+      <select id="timeSelect">
+        <option value="day">День</option>
+        <option value="evening">Вечер</option>
+        <option value="night">Ночь</option>
+      </select>
+      <select id="seasonSelect">
+        <option value="winter">Зима</option>
+        <option value="summer">Лето</option>
+        <option value="autumn">Осень</option>
+      </select>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('simCanvas');
+    const ctx = canvas.getContext('2d');
+    const throttle = document.getElementById('throttle');
+    const speedDisplay = document.getElementById('speedDisplay');
+    const trainSelect = document.getElementById('trainSelect');
+    const timeSelect = document.getElementById('timeSelect');
+    const seasonSelect = document.getElementById('seasonSelect');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const brakeBtn = document.getElementById('brakeBtn');
+    const hornBtn = document.getElementById('hornBtn');
+    const resetZoomBtn = document.getElementById('resetZoomBtn');
+
+    let currentSpeed = 0, targetSpeed = 140, maxSpeed = 250, paused = false, braking = false;
+    let zoom = 1, panX = 0, panY = 0, dragging = false, lastMouse = {x: 0, y: 0};
+    let scroll = 0, flyerDetached = false, flyerPos = {x: 0, y: 0, vx: 0, vy: 0, rot: 0};
+
+    let audioCtx = null;
+    function initAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    function playHorn() {
+      initAudio();
+      const osc1 = audioCtx.createOscillator(), osc2 = audioCtx.createOscillator(), gain = audioCtx.createGain();
+      osc1.type = 'sawtooth'; osc2.type = 'sawtooth';
+      osc1.frequency.value = 370; osc2.frequency.value = 466;
+      gain.gain.setValueAtTime(0.18, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 1.2);
+      osc1.connect(gain); osc2.connect(gain); gain.connect(audioCtx.destination);
+      osc1.start(); osc2.start(); osc1.stop(audioCtx.currentTime + 1.2); osc2.stop(audioCtx.currentTime + 1.2);
+    }
+
+    function resize() {
+      canvas.width = canvas.parentElement.clientWidth;
+      canvas.height = canvas.parentElement.clientHeight;
+    }
+    window.addEventListener('resize', resize); resize();
+
+    trainSelect.addEventListener('change', () => {
+      maxSpeed = Number(trainSelect.value);
+      throttle.max = maxSpeed;
+      if (targetSpeed > maxSpeed) { targetSpeed = maxSpeed; throttle.value = maxSpeed; }
+      flyerDetached = false;
+    });
+    throttle.addEventListener('input', () => { braking = false; targetSpeed = Number(throttle.value); });
+    brakeBtn.addEventListener('click', () => { braking = true; targetSpeed = 0; throttle.value = 0; });
+    pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? '▶ Пуск' : '⏸ Пауза'; });
+    hornBtn.addEventListener('click', playHorn);
+    resetZoomBtn.addEventListener('click', () => { zoom = 1; panX = 0; panY = 0; });
+
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      zoom = Math.min(2.5, Math.max(0.6, zoom - e.deltaY * 0.001));
+    });
+    canvas.addEventListener('mousedown', e => { dragging = true; lastMouse = {x: e.clientX, y: e.clientY}; });
+    window.addEventListener('mouseup', () => dragging = false);
+    window.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      panX += e.clientX - lastMouse.x; panY += e.clientY - lastMouse.y;
+      lastMouse = {x: e.clientX, y: e.clientY};
+    });
+
+    function drawCharacter(x, y, holding, angle) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.fillStyle = '#09090b';
+      if (!holding) {
+        ctx.fillRect(-10, -34, 18, 26);
+        ctx.beginPath(); ctx.arc(-1, -42, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fca5a5'; ctx.fillRect(-9, -45, 5, 3);
+        ctx.fillStyle = '#18181b'; ctx.fillRect(-26, -38, 12, 8);
+        ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.arc(-16, -36, 1.5, 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillRect(-35, -14, 42, 11);
+        ctx.beginPath(); ctx.arc(12, -12, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fca5a5'; ctx.fillRect(4, -15, 5, 3);
+      }
+      ctx.restore();
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      if (!paused) {
+        const accel = braking ? 55 : (targetSpeed > currentSpeed ? 22 : 16);
+        if (Math.abs(targetSpeed - currentSpeed) < 0.5) currentSpeed = targetSpeed;
+        else currentSpeed += Math.sign(targetSpeed - currentSpeed) * accel * dt;
+
+        speedDisplay.textContent = `${Math.round(currentSpeed)} км/ч`;
+        scroll += currentSpeed * 4.5 * dt;
+
+        if (currentSpeed >= maxSpeed - 0.5 && !flyerDetached) {
+          flyerDetached = true;
+          flyerPos = {x: 0, y: 0, vx: -360, vy: -140, rot: 0};
+        }
+        if (flyerDetached) {
+          flyerPos.x += flyerPos.vx * dt;
+          flyerPos.y += flyerPos.vy * dt;
+          flyerPos.vy += 420 * dt;
+          flyerPos.rot -= 4 * dt;
+          if (currentSpeed < maxSpeed * 0.7 && flyerPos.x < -900) flyerDetached = false;
+        }
+      }
+
+      const w = canvas.width, h = canvas.height;
+      const timeMode = timeSelect.value, season = seasonSelect.value;
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+      if (timeMode === 'day') { skyGrad.addColorStop(0, '#1d4ed8'); skyGrad.addColorStop(1, '#bae6fd'); }
+      else if (timeMode === 'evening') { skyGrad.addColorStop(0, '#1e1b4b'); skyGrad.addColorStop(0.6, '#be185d'); skyGrad.addColorStop(1, '#fdba74'); }
+      else { skyGrad.addColorStop(0, '#020617'); skyGrad.addColorStop(1, '#1e293b'); }
+      ctx.fillStyle = skyGrad; ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      const shakeY = currentSpeed > 20 ? Math.sin(now * 0.04) * (currentSpeed / 300) * 1.1 : 0;
+      ctx.translate(w / 2 + panX, h / 2 + panY + shakeY);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-w / 2, -h / 2);
+
+      const groundY = h * 0.78;
+      ctx.fillStyle = season === 'winter' ? '#e2e8f0' : (season === 'autumn' ? '#78350f' : '#15803d');
+      ctx.fillRect(0, groundY, w, h - groundY);
+
+      ctx.fillStyle = '#334155'; ctx.fillRect(0, groundY + 35, w, 34);
+      ctx.fillStyle = '#f8fafc';
+      for (let x = -(scroll * 1.1 % 80); x < w; x += 80) ctx.fillRect(x, groundY + 51, 40, 3);
+      for (let i = 0; i < 3; i++) {
+        const carX = ((w + 200) - ((scroll * 1.4 + i * 480) % (w + 400)));
+        ctx.fillStyle = ['#ef4444', '#3b82f6', '#eab308'][i];
+        ctx.fillRect(carX, groundY + 40, 48, 16);
+        ctx.fillStyle = '#fef08a'; ctx.fillRect(carX - 4, groundY + 45, 5, 5);
+      }
+
+      ctx.fillStyle = '#475569'; ctx.fillRect(0, groundY - 6, w, 16);
+      ctx.fillStyle = '#1e293b';
+      for (let x = -(scroll % 28); x < w; x += 28) ctx.fillRect(x, groundY - 4, 14, 10);
+      ctx.fillStyle = '#cbd5e1'; ctx.fillRect(0, groundY - 8, w, 4);
+
+      const opt = trainSelect.selectedOptions[0];
+      const bodyColor = opt.dataset.color, stripeColor = opt.dataset.stripe;
+      const trainX = w * 0.42, trainY = groundY - 76;
+
+      for (let v = 1; v <= 2; v++) {
+        const vx = trainX - v * 330;
+        ctx.fillStyle = bodyColor; ctx.fillRect(vx, trainY, 320, 64);
+        ctx.fillStyle = stripeColor; ctx.fillRect(vx, trainY + 40, 320, 10);
+        ctx.fillStyle = '#0f172a'; ctx.fillRect(vx + 320, trainY + 4, 10, 56);
+        ctx.fillStyle = timeMode === 'night' ? '#fef08a' : '#38bdf8';
+        for (let wx = vx + 20; wx < vx + 290; wx += 44) ctx.fillRect(wx, trainY + 14, 30, 16);
+      }
+
+      ctx.fillStyle = bodyColor;
+      ctx.beginPath();
+      ctx.moveTo(trainX, trainY);
+      ctx.lineTo(trainX + 270, trainY);
+      ctx.quadraticCurveTo(trainX + 350, trainY + 15, trainX + 375, trainY + 64);
+      ctx.lineTo(trainX, trainY + 64);
+      ctx.closePath(); ctx.fill();
+
+      ctx.fillStyle = stripeColor; ctx.fillRect(trainX, trainY + 40, 355, 10);
+      ctx.fillStyle = timeMode === 'night' ? '#fef08a' : '#38bdf8';
+      for (let wx = trainX + 20; wx < trainX + 240; wx += 44) ctx.fillRect(wx, trainY + 14, 30, 16);
+
+      if (timeMode !== 'day') {
+        const beam = ctx.createLinearGradient(trainX + 370, 0, trainX + 650, 0);
+        beam.addColorStop(0, 'rgba(254,240,138,0.75)'); beam.addColorStop(1, 'rgba(254,240,138,0)');
+        ctx.fillStyle = beam;
+        ctx.beginPath(); ctx.moveTo(trainX + 370, trainY + 48); ctx.lineTo(trainX + 650, trainY + 15); ctx.lineTo(trainX + 650, trainY + 85); ctx.fill();
+      }
+
+      drawCharacter(trainX + 120, trainY, false, -Math.sin(now * 0.01) * (currentSpeed / 4000));
+      if (!flyerDetached) {
+        const lift = (currentSpeed / maxSpeed) * 0.28;
+        drawCharacter(trainX + 220, trainY, true, lift);
+      } else {
+        drawCharacter(trainX + 220 + flyerPos.x, trainY + flyerPos.y, true, flyerPos.rot);
+      }
+
+      ctx.restore();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
